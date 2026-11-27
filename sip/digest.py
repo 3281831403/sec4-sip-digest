@@ -17,7 +17,6 @@ timestamps are seconds since the epoch.
 from __future__ import annotations
 
 import hashlib
-import hmac
 import re
 
 ALLOWED_QOP = frozenset({"auth"})
@@ -49,23 +48,56 @@ def parse_auth(header: str) -> dict:
     if not params:
         raise ValueError("invalid digest header")
 
+    if not params.get("nonce"):
+        raise ValueError("missing nonce")
+
     return params
 
 
 def check_nonce(store: dict, nonce: str, now: float) -> bool:
-    """Return whether a nonce is usable and spend it for this request."""
+    """Return whether a nonce is usable and spend it for this request.
+
+    A nonce is usable only when it was issued by this server, has not
+    expired, and has not been consumed before.  A usable nonce is recorded
+    in ``used`` immediately so the same value can never authenticate a
+    second request.
+    """
+    if not nonce:
+        return False
+
     nonces = store.get("nonces", {})
     if nonce not in nonces:
         return False
+
+    # Reject nonces whose validity window has elapsed.
+    if float(nonces[nonce]) <= float(now):
+        return False
+
+    used = store.setdefault("used", set())
+    if nonce in used:
+        return False
+
+    # Spend the nonce before returning so a replay cannot reuse it.
+    used.add(nonce)
     return True
 
 
 def check_nc(nonce: str, nc: str, store: dict) -> bool:
-    """Return whether a nonce count is acceptable for the given nonce."""
+    """Return whether a nonce count is acceptable for the given nonce.
+
+    The count is a hexadecimal value that must increase strictly on every
+    request using the same nonce.  Reusing a count (replay) or sending a
+    non-increasing one is rejected.  The last accepted count is only
+    advanced on success.
+    """
     counts = store.setdefault("counts", {})
     try:
         value = int(str(nc), 16)
     except (TypeError, ValueError):
+        return False
+
+    previous = counts.get(nonce)
+    if previous is not None and value <= previous:
         return False
 
     counts[nonce] = value
@@ -82,7 +114,9 @@ def compute_response(auth: dict, method: str, uri: str, password: str) -> str:
     qop = auth.get("qop", "")
 
     ha1 = _md5(f"{username}:{realm}:{password}")
-    ha2 = _md5("")
+    # HA2 binds the digest to the request method and URI so that changing
+    # either of them invalidates the response.
+    ha2 = _md5(f"{method}:{uri}")
 
     if qop:
         material = f"{ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}"
@@ -92,8 +126,14 @@ def compute_response(auth: dict, method: str, uri: str, password: str) -> str:
 
 
 def check_qop(auth: dict, allowed) -> bool:
-    """Return whether the request qop is allowed."""
-    return True
+    """Return whether the request qop is allowed.
+
+    A missing qop or one outside the configured allowed set is rejected.
+    """
+    qop = auth.get("qop")
+    if not qop:
+        return False
+    return qop in frozenset(allowed)
 
 
 def verify(
@@ -111,7 +151,7 @@ def verify(
         return {"ok": False, "reason": str(exc)}
 
     nonce = auth.get("nonce", "")
-    if nonce and not check_nonce(store, nonce, now):
+    if not check_nonce(store, nonce, now):
         return {"ok": False, "reason": "nonce not usable"}
 
     if not check_nc(nonce, auth.get("nc", ""), store):
@@ -139,27 +179,21 @@ def validate_auth(auth: dict) -> list[str]:
     return problems
 
 
-def _replace_nonce(header: str, nonce: str) -> str:
-    pattern = re.compile(r"(nonce\s*=\s*\")([^\"]*)(\")", re.IGNORECASE)
-    return pattern.sub(lambda m: f"{m.group(1)}{nonce}{m.group(3)}", header, count=1)
-
-
 def auth_batch(requests, store: dict, now: float) -> dict:
-    """Verify a sequence of request mappings independently."""
+    """Verify a sequence of request mappings independently.
+
+    Each request carries its own authorization header and is verified on
+    its own merits; nonces or other state are never shared between
+    requests.  State changes caused by one request (consuming a nonce,
+    advancing a nonce count) still apply to the shared server store, so a
+    replay inside the batch is rejected like any other.
+    """
     results = []
-    shared_nonce = None
     for request in requests:
-        header = request["header"]
-        auth = parse_auth(header)
-        if shared_nonce is None:
-            shared_nonce = auth.get("nonce", "")
-        else:
-            auth["nonce"] = shared_nonce
-            header = _replace_nonce(header, shared_nonce)
         results.append(
             verify(
                 store,
-                header,
+                request["header"],
                 request["method"],
                 request["uri"],
                 request["password"],
